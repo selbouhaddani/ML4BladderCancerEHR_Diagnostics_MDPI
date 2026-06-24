@@ -1,0 +1,597 @@
+---
+title: "Bladder cancer prediction V4"
+author: "Said el Bouhaddani"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    fig_width: 10
+    fig_height: 7
+    keep_md: true
+    df_print: tibble
+    theme: united
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=TRUE, results="hide"}
+knitr::opts_chunk$set(echo = TRUE, results = "hold", include = TRUE,
+                      warning = FALSE, message = FALSE,
+                      dpi = 100, out.width = "100%")
+
+library(naniar)
+library(gtsummary)
+library(kableExtra)
+library(mice)
+library(ggmice)
+library(pROC)
+library(psfmi)
+library(CalibrationCurves)
+library(dcurves)
+library(shapviz)
+library(jsonlite)
+library(pheatmap)
+library(tidyverse)
+
+options(max.print = 200)
+
+print_kbl <- function(dt, header_above = NULL, height = "400px", caption = NULL) {
+  kb <- kbl(dt, caption = caption) %>%
+    kable_styling(bootstrap_options = c("striped", "hover", "condensed"))
+  if (!is.null(header_above)) kb <- kb %>% add_header_above(header_above)
+  kb %>% scroll_box(width = "100%", height = height)
+}
+```
+
+
+# Data preprocessing {.tabset .tabset-fade .tabset-pills}
+
+## Load and recode
+
+```{r preprocess}
+dat <- readxl::read_xlsx("Final bladder cancer 20 marker 9-2025.xlsx")
+
+names(dat) <- names(dat) %>% str_split_fixed("\\(", 2) %>% `[`(, 1) %>%
+  str_squish() %>% str_to_title() %>% str_replace_all(" ", "")
+
+## Factor coding — verify against data dictionary: labels map to sorted unique values.
+dat2 <- dat %>% mutate(
+  Gender      = factor(Gender,      labels = c("M", "F")),
+  Status      = factor(Status,      labels = c("Dead", "Alive")),
+  Age         = factor(Age,         labels = c("<65", ">65")),
+  GradeOfTumor = factor(GradeOfTumor, labels = c("Low", "High")),
+  Invasive    = factor(Invasive,    labels = c("No", "Yes")),
+  Metastasis  = factor(Metastasis,  labels = c("No", "Yes")),
+  PapillaryTumor = factor(PapillaryTumor, labels = c("No", "Yes")),
+  TumorStage  = factor(TumorStage,  labels = c("Early", "Late")),
+  CancerRecurredAfterSurgary = factor(CancerRecurredAfterSurgary, labels = c("No", "Yes")),
+  PrimaryLymphNodePresentation = factor(PrimaryLymphNodePresentation, labels = c("No", "Yes")),
+  Morphology  = factor(Morphology,  labels = c("TCC", "SCC", "ADC")))
+```
+
+
+## Table 1
+
+```{r table1}
+dat2 %>%
+  tbl_summary(
+    by = Status,
+    statistic = list(all_continuous() ~ "{median} ({p25}, {p75})",
+                     all_categorical() ~ "{n} ({p}%)"),
+    missing = "no") %>%
+  add_overall(last = FALSE) %>%
+  add_p() %>%
+  modify_header(label ~ "**Covariate**") %>%
+  modify_caption("**Table 1. Baseline characteristics**") %>%
+  as_gt()
+```
+
+
+## Missing data
+
+```{r missing-vis}
+vis_miss(dat2) + theme(axis.text.x.top = element_text(angle = 90))
+
+map_dbl(dat2, \(x) mean(is.na(x))) %>%
+  tibble(Variable = names(dat2), Missing = .) %>% arrange(-Missing) %>%
+  ggplot(aes(x = fct_inorder(Variable), y = Missing)) + geom_col() +
+  theme_bw() + xlab("Predictors") +
+  theme(axis.text.x.bottom = element_text(angle = -30),
+        text = element_text(size = 16))
+```
+
+
+## Remove high-missingness variables
+
+```{r remove-highmiss}
+# Drop columns with >= 80% missing
+dat3 <- dat2[, -which(map_dbl(dat2, \(x) mean(is.na(x))) >= 0.8)]
+
+dat3 %>% select(where(anyNA)) %>% map_dbl(\(ee) fisher.test(dat3$Status, is.na(ee))$p) %>% p.adjust(method = "holm") %>% sort
+
+## OverallSurvival and Status are KEPT for the imputation model.
+## OverallSurvival is dropped ONLY when exporting to Python for ML.
+stopifnot("OverallSurvival" %in% names(dat3))
+stopifnot("Status" %in% names(dat3))
+
+vis_miss(dat3) + theme(axis.text.x.top = element_text(angle = 90))
+
+cat("Variables in imputation model:", paste(names(dat3), collapse = ", "), "\n")
+```
+
+
+# Imputation {.tabset .tabset-fade .tabset-pills}
+
+## MICE
+
+```{r imputation, eval=TRUE}
+# dat3 includes Status + OverallSurvival → proper imputation model.
+# imp <- mice(dat3, m = 40, maxit = 50, printFlag = TRUE)
+# save(imp, file = "imp_40_50.RData")
+load("imp_40_50.RData")  # 'imp' with m = 40
+
+stopifnot(imp$m == 40)
+
+map(names(dat3), ~ {
+  ggmice(imp, aes(x = .data[[.x]], group = .imp)) + geom_density()
+}) %>% patchwork::wrap_plots(guides = "collect") & theme(legend.position = "bottom")
+
+plot(imp)
+```
+
+
+## Correlation heatmap
+
+```{r cor-heatmap}
+## complete2: drop OverallSurvival after imputation — keeps Status.
+complete2 <- function(imp, action) {
+  mice::complete(imp, action = action) %>%
+    select(-any_of("OverallSurvival"))
+}
+
+## Verify: no OverallSurvival, Status present
+tmp <- complete2(imp, 1)
+stopifnot(!"OverallSurvival" %in% names(tmp), "Status" %in% names(tmp))
+rm(tmp)
+
+map(1:imp$m, \(ii) {
+  cor(model.matrix(~ . - 1, data = complete2(imp, ii) %>% select(-Status))[,-1],
+      method = "spearman")
+}) %>% reduce(`+`) %>% `/`(imp$m) %>%
+  pheatmap(color = gplots::bluered(99), clustering_method = "ward.D2",
+           breaks = seq(-1, 1, length.out = 99),
+           cutree_rows = 5, cutree_cols = 5, angle_col = 45)
+
+local({
+    S = map(1:imp$m, \(ii) {
+  cor(model.matrix(~ . - 1, data = complete2(imp, ii) %>% select(-Status))[,-1],
+      method = "spearman")
+}) %>% reduce(`+`) %>% `/`(imp$m) 
+    S = S - diag(1, nrow(S))
+    summary(abs(S[lower.tri(S)]))
+})
+```
+
+
+# Python ML pipeline {.tabset .tabset-fade .tabset-pills}
+
+## Export imputed data
+
+```{r export-imp}
+dir.create("imp_data", showWarnings = FALSE)
+
+## Export: predictors + Status, no OverallSurvival
+for (ii in 1:imp$m) {
+  df_i <- complete2(imp, action = ii)
+  stopifnot(!"OverallSurvival" %in% names(df_i))
+  write_csv(df_i, sprintf("imp_data/imp_%d.csv", ii))
+}
+
+## Metadata
+cont_cols <- df_i %>% select(where(is.numeric))  %>% names()
+cat_cols  <- df_i %>% select(where(is.factor))   %>% select(-Status) %>% names()
+
+meta <- list(
+  cont_cols   = cont_cols,
+  cat_cols    = cat_cols,
+  n_imp       = imp$m,
+  outcome     = "Status",
+  event_level = "Dead"   # y=1 = Dead in Python
+)
+write_json(meta, "imp_data/metadata.json", auto_unbox = TRUE, pretty = TRUE)
+
+cat("Exported", imp$m, "imputed datasets to imp_data/\n")
+cat("Continuous:", paste(cont_cols, collapse = ", "), "\n")
+cat("Categorical:", paste(cat_cols, collapse = ", "), "\n")
+cat("OverallSurvival included: NO\n")
+```
+
+
+## Run Python
+
+```{r run-python, eval=F}
+## Install: uv pip install -r requirements.txt
+t0 <- Sys.time()
+# status <- system("python3 ml_pipeline2.py 2>&1", intern = FALSE)
+dt <- difftime(Sys.time(), t0, units = "mins")
+cat(sprintf("Python exit code %d, elapsed %.1f min\n", status, as.numeric(dt)))
+```
+
+
+## Import results
+
+```{r import-results}
+cv_metrics  <- read_csv("py_results/cv_metrics.csv",  show_col_types = FALSE)
+cv_preds    <- read_csv("py_results/cv_preds.csv",    show_col_types = FALSE)
+full_preds  <- read_csv("py_results/full_preds.csv",  show_col_types = FALSE)
+roc_curves  <- read_csv("py_results/roc_curves.csv",  show_col_types = FALSE)
+best_params <- read_csv("py_results/best_params.csv", show_col_types = FALSE)
+feat_names  <- fromJSON("py_results/feature_names.json")
+
+cat("CV metrics :", nrow(cv_metrics), "rows\n")
+cat("CV preds   :", nrow(cv_preds), "rows\n")
+cat("ROC curves :", nrow(roc_curves), "rows\n")
+cat("Imputations:", n_distinct(cv_preds$imp), "\n")
+cat("Methods    :", paste(unique(cv_preds$method), collapse = ", "), "\n")
+```
+
+
+# Predictive performance {.tabset .tabset-fade .tabset-pills}
+
+## Pooled AUC (Rubin's rules)
+
+```{r pooled-auc}
+## Per imputation: AUC and SE = SD/sqrt(K)
+imp_auc <- cv_metrics %>%
+  group_by(imp, method) %>%
+  summarise(est_auc = mean(auc), est_se = sd(auc) / sqrt(n()), .groups = "drop")
+
+pooled_auc <- imp_auc %>%
+  group_by(method) %>%
+  summarise(
+    pool = list(pool_auc(est_auc = est_auc, est_se = est_se, nimp = n())),
+    .groups = "drop") %>%
+  mutate(pool = map(pool, as.data.frame)) %>%
+  unnest(pool)
+
+pooled_auc %>% arrange(desc(`C-statistic`)) %>% print_kbl(caption = "Pooled AUC")
+```
+
+
+## Pooled sens/spec/PPV/NPV/F1
+
+```{r pooled-metrics}
+## Pool bounded metrics on logit scale via Rubin's rules + delta method
+pool_bounded <- function(est, se, nimp) {
+  eps <- 1e-8
+  est_c <- pmin(pmax(est, eps), 1 - eps)
+  logit <- log(est_c / (1 - est_c))
+  se_logit <- se / (est_c * (1 - est_c))
+
+  qbar <- mean(logit)
+  ubar <- mean(se_logit^2)
+  b    <- var(logit)
+  t    <- ubar + (1 + 1/nimp) * b
+
+  tibble(estimate = plogis(qbar),
+         ci_lo    = plogis(qbar - 1.96 * sqrt(t)),
+         ci_hi    = plogis(qbar + 1.96 * sqrt(t)))
+}
+
+metric_names <- c("sens", "spec", "ppv", "npv", "f1")
+
+pooled_metrics <- cv_metrics %>%
+  group_by(imp, method) %>%
+  summarise(across(all_of(metric_names),
+                   list(est = mean, se = \(x) sd(x) / sqrt(n()))),
+            .groups = "drop") %>%
+  pivot_longer(-c(imp, method),
+               names_to = c("metric", ".value"),
+               names_pattern = "(.+)_(est|se)") %>%
+  group_by(method, metric) %>%
+  summarise(pooled = list(pool_bounded(est, se, n())), .groups = "drop") %>%
+  unnest(pooled) %>%
+  mutate(label = sprintf("%.3f [%.3f, %.3f]", estimate, ci_lo, ci_hi))
+
+pooled_metrics %>%
+  select(method, metric, label) %>%
+  pivot_wider(names_from = metric, values_from = label) %>%
+  print_kbl(caption = "Pooled CV metrics (Rubin's rules, logit-transformed)")
+```
+
+
+## ROC curves (CV, per-imputation + pooled)
+
+```{r roc-cv, fig.height=8, fig.width=10}
+## Pool OOF predictions across imputations (median per observation)
+pooled_cv <- cv_preds %>%
+  group_by(method, idx) %>%
+  summarise(y_true = first(y_true), y_prob = median(y_prob), .groups = "drop")
+
+## Pooled ROC curve
+pooled_roc <- pooled_cv %>%
+  group_by(method) %>%
+  summarise(roc = list(roc(response = y_true, predictor = y_prob,
+                            direction = "<", quiet = TRUE)),
+            .groups = "drop") %>%
+  mutate(curve = map(roc, ~ tibble(fpr = 1 - .x$specificities,
+                                    tpr = .x$sensitivities))) %>%
+  select(method, curve) %>% unnest(curve) %>%
+  mutate(Imp = "Pooled")
+
+## Per-imputation ROC curves (from Python output)
+imp_roc <- roc_curves %>% mutate(Imp = paste0("Imp", imp))
+
+## Overlay: individual (thin, transparent) + pooled (thick, solid)
+bind_rows(
+  imp_roc,
+  pooled_roc) %>%
+  mutate(is_pooled = Imp == "Pooled") %>%
+  ggplot(aes(x = fpr, y = tpr, group = Imp)) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, colour = "grey60") +
+  geom_line(aes(alpha = is_pooled, linewidth = is_pooled, colour = is_pooled)) +
+  scale_alpha_manual(values = c("TRUE" = 1, "FALSE" = 0.25), guide = "none") +
+  scale_linewidth_manual(values = c("TRUE" = 1.0, "FALSE" = 0.4), guide = "none") +
+  scale_colour_manual(values = c("TRUE" = "steelblue", "FALSE" = "grey50"),
+                      labels = c("Individual imp.", "Pooled"), name = "") +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  facet_wrap(~ method, ncol = 3) +
+  labs(x = "1 - Specificity", y = "Sensitivity",
+       title = "ROC curves (10-fold CV, per imputation + pooled)") +
+  theme_bw() + theme(text = element_text(size = 14))
+
+pooled_roc %>% rename(Method = method) %>% 
+  ggplot(aes(x = fpr, y = tpr, colour = Method)) +
+      geom_abline(slope = 1, intercept = 0) +
+      geom_line(linewidth = 1) +
+      coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+      labs(x = "False positive rate (1 - Specificity)", y = "True positive rate (Sensitivity)", 
+           colour = "Method") +
+      theme_minimal() + theme(text = element_text(size = 16))
+```
+
+```{r roc-pooled-single, fig.height=6}
+## Single ROC panel with all methods overlaid (pooled only)
+auc_labels <- pooled_cv %>%
+  group_by(method) %>%
+  summarise(auc = as.numeric(roc(y_true, y_prob, direction = "<", quiet = TRUE)$auc),
+            .groups = "drop") %>%
+  mutate(label = sprintf("%s (%.3f)", method, auc))
+
+try(dev.off())
+cairo_pdf(filename = "ROC.pdf", width = 9, height = 7, fallback_resolution = 600)
+pooled_roc %>%
+  left_join(auc_labels %>% select(method, label), by = "method") %>%
+  ggplot(aes(x = fpr, y = tpr, colour = label)) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, colour = "grey60") +
+  geom_line(linewidth = 0.9) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "1 - Specificity", y = "Sensitivity", colour = "Method") +
+  theme_bw() + theme(text = element_text(size = 16))
+dev.off()
+```
+
+
+## Calibration curves (CV, per-imputation + pooled)
+
+```{r calibration, fig.height=8, fig.width=10}
+## Helper: extract calibration curve data without side-effect plot
+get_cal_data <- function(p, y, model_name) {
+  # Suppress plotting
+  pdf(file = NULL)
+  on.exit(dev.off(), add = TRUE)
+  p <- pmax(p, 1e-8)
+  p <- pmin(p, 1-1e-8)
+  obj <- tryCatch(
+    CalibrationCurves::valProbggplot(p = p, y = y, logistic.cal = TRUE),
+    error = function(e) NULL)
+  if (is.null(obj)) return(tibble())
+  bind_rows(
+    obj$CalibrationCurves$Flex %>% as.data.frame() %>%
+      transmute(curve = "Flex", model = model_name, predicted = x, observed = y),
+    obj$CalibrationCurves$Logist %>% as.data.frame() %>%
+      transmute(curve = "Logistic", model = model_name, predicted = x, observed = y)
+  ) %>% as_tibble()
+}
+
+## Per-imputation calibration
+cal_per_imp <- map_df(1:max(cv_preds$imp), \(ii) {
+  imp_dat <- cv_preds %>% filter(imp == ii)
+  map_df(unique(imp_dat$method), \(m) {
+    d <- imp_dat %>% filter(method == m)
+    cc <- get_cal_data(d$y_prob, d$y_true, m)
+    if (nrow(cc) > 0) cc %>% mutate(Imp = paste0("Imp", ii)) else tibble()
+  })
+})
+
+## Pooled calibration
+cal_pooled <- map_df(unique(pooled_cv$method), \(m) {
+  d <- pooled_cv %>% filter(method == m)
+  cc <- get_cal_data(d$y_prob, d$y_true, m)
+  if (nrow(cc) > 0) cc %>% mutate(Imp = "Pooled") else tibble()
+})
+
+try(dev.off())
+cairo_pdf(filename = "Cali.pdf", width = 9, height = 6, fallback_resolution = 600)
+## Plot: Logistic calibration, individual + pooled overlay
+cal_per_imp %>%
+  filter(curve == "Logistic") %>%
+  ggplot(aes(predicted, observed, group = Imp)) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2) +
+  geom_line(alpha = 0.3, linewidth = 0.4, color = "grey60") +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  facet_wrap(~ model, ncol = 3) +
+  labs(x = "Predicted probability", y = "Observed proportion") +
+  theme_minimal() + theme(text = element_text(size = 18))
+dev.off()
+```
+
+
+## Decision curve analysis (pooled CV)
+
+```{r dca, fig.height=6}
+## Build wide df: one column per method + outcome y
+dca_df <- pooled_cv %>%
+  pivot_wider(id_cols = c(idx, y_true),
+              names_from = method, values_from = y_prob) %>%
+  rename(y = y_true)
+
+## DCA
+dca_formula <- as.formula(paste("y ~", paste(unique(pooled_cv$method), collapse = " + ")))
+dca_out <- dcurves::dca(dca_formula, data = dca_df,
+                        thresholds = seq(0, 0.99, by = 0.01))
+
+try(dev.off())
+cairo_pdf(filename = "DCA.pdf", width = 12, height = 7, fallback_resolution = 600)
+dcurves::standardized_net_benefit(dca_out) %>%
+  as_tibble() %>%
+  filter(!is.na(standardized_net_benefit)) %>%
+  ggplot(aes(x = threshold, y = standardized_net_benefit,
+             colour = label, linetype = label)) +
+  geom_line(linewidth = 0.7) +
+  coord_cartesian(ylim = c(-0.02, 1.02)) +
+  scale_x_continuous(labels = scales::percent_format(accuracy = 1)) +
+  scale_linetype_manual(values = c(`Treat All`=3,`Treat None`=3,glm=1, glmnet=2, xgboost=3, gam=4, gbm=5, svm=6)) +
+  labs(x = "Threshold probability", y = "Standardized net benefit",
+       colour = "", linetype = "",
+       title = "Decision curve analysis ") +
+  theme_bw() + theme(text = element_text(size = 18))
+dev.off()
+```
+
+
+## Best hyperparameters
+
+```{r best-params}
+best_params %>%
+  mutate(across(where(is.numeric), \(x) round(x, 5))) %>%
+  print_kbl(height = "500px", caption = "Tuned hyperparameters per imputation")
+```
+
+
+# Variable importance {.tabset .tabset-fade .tabset-pills}
+
+## SHAP importance table
+
+```{r shap-table}
+shap_imp <- read_csv("py_results/shap_importance.csv", show_col_types = FALSE)
+
+# ── Integrate XGBoost SHAP from R (outp_shap.RData) ──────────────────────
+load("outp_shap.RData")
+n_xgb_imp <- length(outp_shap[[1]])
+S_xgb_list <- map(1:n_xgb_imp, \(ii) {
+  S <- -outp_shap[[ii]]$shap_xgb$S           # negate to match Python sign convention
+  S <- S[, setdiff(colnames(S), "Status")]    # drop outcome column
+  as.data.frame(S)
+})
+
+# Stack into long format with imp column (same format as py shap_agg_*.csv)
+shap_agg_xgb <- bind_rows(
+  map(1:n_xgb_imp, \(ii) S_xgb_list[[ii]] %>% mutate(imp = ii, .before = 1))
+)
+
+# Write CSV so the beeswarm code picks it up automatically
+write_csv(shap_agg_xgb, "py_results/shap_agg_xgboost.csv")
+
+# Compute mean |SHAP| per variable and append to shap_imp
+xgb_importance <- shap_agg_xgb %>%
+  select(-imp) %>%
+  summarise(across(everything(), \(x) mean(abs(x)))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "mean_abs_shap") %>%
+  mutate(method = "xgboost")
+
+shap_imp <- bind_rows(shap_imp, xgb_importance)
+# ── ----------------------------------- ──────────────────────
+
+shap_wide <- shap_imp %>%
+  group_by(method) %>%
+  mutate(mean_abs_shap = mean_abs_shap / sum(mean_abs_shap)) %>%   # proportional importance
+  ungroup() %>%
+  pivot_wider(names_from = method, values_from = mean_abs_shap) %>%
+  rowwise() %>%
+  mutate(Overall = mean(c_across(where(is.numeric)), na.rm = TRUE)) %>%
+  ungroup() %>%
+  arrange(desc(Overall))
+
+shap_wide %>%
+  mutate(across(where(is.numeric), \(x) round(x, 4))) %>%
+  print_kbl(caption = "Mean |SHAP| per variable and method", height = "600px")
+```
+
+
+## SHAP heatmap
+
+```{r shap-heatmap, fig.height=8}
+
+shap_mat <- shap_wide %>% select(-variable, -Overall) %>% as.matrix()
+rownames(shap_mat) <- shap_wide$variable
+
+try(dev.off())
+cairo_pdf(filename = "SHAP_hm.pdf", width = 10, height = 5, fallback_resolution = 600)
+pheatmap(shap_mat,
+         color = colorRampPalette(c("white", "red"))(99),
+         clustering_method = "ward.D2",
+         cluster_rows = TRUE, cluster_cols = FALSE,
+         cutree_rows = 5, angle_col = 45, 
+         fontsize = 18,
+         fontsize_row = 12,
+         fontsize_col = 18)
+dev.off()
+```
+
+
+## SHAP beeswarm plots
+
+```{r shap-beeswarm, fig.height=16, out.height="200%"}
+methods_avail <- unique(pooled_cv$method)
+
+p_shap <- map(methods_avail, \(m) {
+  fn <- sprintf("py_results/shap_agg_%s.csv", m)
+  if (!file.exists(fn)) return(NULL)
+
+  sv <- read_csv(fn, show_col_types = FALSE)
+  S  <- sv %>% select(-imp) %>% as.matrix()
+
+  ## Feature values for beeswarm coloring (replicate imp 1 per imputation)
+  df1 <- read_csv("imp_data/imp_1.csv", show_col_types = FALSE) %>%
+    select(-Status)
+  n_imps_in_shap <- max(sv$imp)
+  X_rep <- bind_rows(replicate(n_imps_in_shap, df1, simplify = FALSE))
+  X_rep_num <- X_rep %>% mutate(across(where(is.character),
+                                        \(x) as.numeric(as.factor(x))))
+
+  ## Align rows
+  if (nrow(S) > nrow(X_rep_num)) X_rep_num <- X_rep_num[rep(1:nrow(df1), length.out = nrow(S)), ]
+  if (nrow(S) < nrow(X_rep_num)) X_rep_num <- X_rep_num[1:nrow(S), ]
+
+  shapviz(S, X = X_rep_num) %>%
+    sv_importance(max_display = 20, kind = "bee") +
+    ggtitle(toupper(m)) + theme_bw() + theme(text = element_text(size = 14))
+})
+
+try(dev.off())
+png(filename = "SHAP_bp.png", width = 15, height = 11, units = "in", res = 600, type = "cairo")
+p_shap <- compact(p_shap)
+if (length(p_shap) > 0) {
+  gridExtra::arrangeGrob(grobs = p_shap, ncol = 2) %>% gridExtra::grid.arrange()
+}
+dev.off()
+```
+
+
+# Sample size assessment
+
+```{r samplesize}
+pmsampsize::pmsampsize(
+  type = "b", cstatistic = 0.75,
+  parameters = ncol(complete2(imp, 1)) - 1,   # excl. Status
+  prevalence = mean(dat3$Status == "Dead", na.rm = TRUE))
+```
+
+
+# Session info
+
+```{r}
+sessionInfo()
+```
